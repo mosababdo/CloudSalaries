@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -7,6 +7,12 @@
     <RootNamespace>MultiTenantAuth.Api</RootNamespace>
     <UserSecretsId>f727db60-946a-4731-9717-d29e34b1fb29</UserSecretsId>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="MultiTenantAuth.Client\**" />
+    <Content Remove="MultiTenantAuth.Client\**" />
+    <None Remove="MultiTenantAuth.Client\**" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Pomelo 9.x runs on net10.0 (EF Core 9). Move to Pomelo 10.x once it is released and you have verified it. -->
