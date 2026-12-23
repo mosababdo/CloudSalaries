@@ -12,7 +12,11 @@ public sealed class TokenCleanupService(IServiceScopeFactory scopes, TimeProvide
     : BackgroundService
 {
     private const int Batch = 1000;
-    private const string LockName = "refresh_token_cleanup";
+    private static readonly string DeleteBatchSql =
+        $"DELETE FROM refresh_tokens WHERE ExpiresAt < {{0}} ORDER BY ExpiresAt LIMIT {Batch}";
+
+    // Scope the advisory lock to this database while staying well within MySQL's 64-char lock-name limit.
+    private const string LockSqlExpr = "CONCAT('rt_cleanup:', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 16))";
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -48,7 +52,7 @@ public sealed class TokenCleanupService(IServiceScopeFactory scopes, TimeProvide
         var acquired = false;
         try
         {
-            acquired = (await db.Database.SqlQuery<long?>($"SELECT GET_LOCK({LockName}, 0) AS `Value`")
+            acquired = (await db.Database.SqlQueryRaw<long?>($"SELECT GET_LOCK({LockSqlExpr}, 0) AS `Value`")
                 .ToListAsync(ct)).FirstOrDefault() == 1;
             if (!acquired) return; // another instance is running it
 
@@ -56,8 +60,7 @@ public sealed class TokenCleanupService(IServiceScopeFactory scopes, TimeProvide
             do
             {
                 ct.ThrowIfCancellationRequested();
-                n = await db.Database.ExecuteSqlInterpolatedAsync(
-                    $"DELETE FROM refresh_tokens WHERE ExpiresAt < {cutoff} LIMIT {Batch}", ct);
+                n = await db.Database.ExecuteSqlRawAsync(DeleteBatchSql, [cutoff], ct);
                 total += n;
                 if (n == Batch) await Task.Delay(50, ct); // be gentle with the primary
             } while (n == Batch);
@@ -69,7 +72,7 @@ public sealed class TokenCleanupService(IServiceScopeFactory scopes, TimeProvide
             // Release even when cancelled; closing the connection would release it too, this is explicit.
             if (acquired)
             {
-                try { await db.Database.ExecuteSqlInterpolatedAsync($"DO RELEASE_LOCK({LockName})", CancellationToken.None); }
+                try { await db.Database.ExecuteSqlRawAsync($"DO RELEASE_LOCK({LockSqlExpr})", CancellationToken.None); }
                 catch (Exception ex) { log.LogWarning(ex, "Could not release cleanup lock; it ends with the connection"); }
             }
             await db.Database.CloseConnectionAsync();

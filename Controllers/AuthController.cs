@@ -41,8 +41,11 @@ public sealed class AuthController(AuthService auth, OriginValidator origins, IL
     /// Native clients: send {"refreshToken": "..."} and keep it in Keychain/Keystore.
     /// </summary>
     [HttpPost("refresh"), AllowAnonymous]
-    public async Task<IActionResult> Refresh([FromBody] RefreshRequest? body, CancellationToken ct)
+    public async Task<IActionResult> Refresh(CancellationToken ct)
     {
+        var (body, bodyError) = await ReadOptionalRefreshRequestAsync(ct);
+        if (bodyError is not null) return bodyError;
+
         var bodyMode = !string.IsNullOrEmpty(body?.RefreshToken);
         string? raw = body?.RefreshToken;
 
@@ -69,8 +72,11 @@ public sealed class AuthController(AuthService auth, OriginValidator origins, IL
     }
 
     [HttpPost("logout"), AllowAnonymous]
-    public async Task<IActionResult> Logout([FromBody] RefreshRequest? body, CancellationToken ct)
+    public async Task<IActionResult> Logout(CancellationToken ct)
     {
+        var (body, bodyError) = await ReadOptionalRefreshRequestAsync(ct);
+        if (bodyError is not null) return bodyError;
+
         var raw = body?.RefreshToken;
         if (string.IsNullOrEmpty(raw))
         {
@@ -131,6 +137,41 @@ public sealed class AuthController(AuthService auth, OriginValidator origins, IL
 
     private static CookieOptions CookieDelete() =>
         new() { Path = "/api/auth", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict };
+
+    // Read manually instead of [FromBody] so cookie-mode POSTs with an empty body (and no Content-Type)
+    // do not fail with 400/415 under [ApiController].
+    private async Task<(RefreshRequest? Body, IActionResult? Error)> ReadOptionalRefreshRequestAsync(CancellationToken ct)
+    {
+        if (await IsEmptyBodyAsync(ct)) return (null, null);
+        if (!Request.HasJsonContentType()) return (null, StatusCode(StatusCodes.Status415UnsupportedMediaType));
+
+        RefreshRequest? body;
+        try
+        {
+            body = await Request.ReadFromJsonAsync<RefreshRequest>(ct);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return (null, BadRequest(new { error = "invalid_json" }));
+        }
+
+        if (body?.RefreshToken is { Length: > 128 })
+            return (null, BadRequest(new { error = "invalid_request" }));
+
+        return (body, null);
+    }
+
+    private async Task<bool> IsEmptyBodyAsync(CancellationToken ct)
+    {
+        if (Request.ContentLength is 0) return true;
+        if (Request.ContentLength > 0) return false;
+
+        Request.EnableBuffering();
+        var buf = new byte[1];
+        var read = await Request.Body.ReadAsync(buf, ct);
+        Request.Body.Position = 0;
+        return read == 0;
+    }
 
     private ClientInfo Client() => new(Request.Headers.UserAgent.ToString(),
         HttpContext.Connection.RemoteIpAddress?.GetAddressBytes());

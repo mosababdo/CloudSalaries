@@ -5,6 +5,7 @@ using MultiTenantAuth.Api.Data;
 using MultiTenantAuth.Api.Domain;
 using MultiTenantAuth.Api.Options;
 using MultiTenantAuth.Api.Telemetry;
+using MultiTenantAuth.Api.Tenancy;
 using MySqlConnector;
 
 namespace MultiTenantAuth.Api.Auth;
@@ -14,6 +15,7 @@ public sealed class AuthService(
     SignInManager<AppUser> signIn,
     IPasswordHasher<AppUser> passwordHasher,
     AppDbContext db,
+    ITenantContext tenant,
     RefreshTokenHasher hasher,
     AccessTokenService tokens,
     IOptions<MultiTenantAuth.Api.Options.TokenOptions> options,
@@ -75,10 +77,24 @@ public sealed class AuthService(
 
     private async Task<AuthResult> RefreshOnceAsync(string rawToken, ClientInfo client, CancellationToken ct)
     {
-        var now = Now();
         var hash = hasher.Hash(rawToken);
 
+        // Read immutable owner identifiers first so every mutating path locks in the same order
+        // (users row -> refresh_tokens rows), preventing logout-vs-refresh races even under READ COMMITTED.
+        var meta = await db.RefreshTokens.AsNoTracking()
+            .Where(t => t.TokenHash == hash)
+            .Select(t => new { t.UserId, t.TenantId })
+            .FirstOrDefaultAsync(ct);
+
+        if (meta is null)
+        {
+            AuthTelemetry.Refresh("invalid");
+            return new(AuthError.InvalidToken);
+        }
+
         await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockUserAsync(meta.UserId, meta.TenantId, ct);
+        var now = Now();
 
         // Atomic claim: only one caller can move used_at from NULL to a value.
         // The tenant query filter also applies here, so a token from another tenant never matches.
@@ -89,8 +105,9 @@ public sealed class AuthService(
 
         if (claimed == 0)
         {
-            await tx.RollbackAsync(ct);
-            return await RejectAsync(hash, now, ct);
+            var rejected = await RejectAsync(hash, now, ct);
+            await tx.CommitAsync(ct);
+            return rejected;
         }
 
         var old = await db.RefreshTokens.AsNoTracking().SingleAsync(t => t.TokenHash == hash, ct);
@@ -116,24 +133,42 @@ public sealed class AuthService(
     public async Task LogoutAsync(string rawToken, CancellationToken ct)
     {
         var hash = hasher.Hash(rawToken);
-        var familyId = await db.RefreshTokens.Where(t => t.TokenHash == hash)
-            .Select(t => (Guid?)t.FamilyId).FirstOrDefaultAsync(ct);
-        if (familyId is { } f)
-            await RevokeFamilyAsync(f, "logout", Now(), ct);
+        var meta = await db.RefreshTokens.AsNoTracking()
+            .Where(t => t.TokenHash == hash)
+            .Select(t => new { t.FamilyId, t.UserId, t.TenantId })
+            .FirstOrDefaultAsync(ct);
+        if (meta is null) return;
+
+        await using var tx = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(ct)
+            : null;
+        await LockUserAsync(meta.UserId, meta.TenantId, ct);
+        await RevokeFamilyAsync(meta.FamilyId, "logout", Now(), ct);
+        if (tx is not null) await tx.CommitAsync(ct);
     }
 
     /// <summary>Password change, account compromise, admin action, "sign out everywhere".</summary>
     public async Task<int> RevokeAllForUserAsync(Guid userId, string reason, CancellationToken ct)
     {
+        await using var tx = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(ct)
+            : null;
+        await LockUserAsync(userId, tenant.TenantId, ct);
         var now = Now();
         var n = await db.RefreshTokens.Where(t => t.UserId == userId && t.RevokedAt == null)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(t => t.RevokedAt, now)
                 .SetProperty(t => t.RevokeReason, reason), ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         AuthTelemetry.Revoked(reason, n);
         log.LogInformation(AuditEvents.AllRevoked, "Revoked {Count} tokens for user {UserId} ({Reason})", n, userId, reason);
         return n;
     }
+
+    private Task LockUserAsync(Guid userId, Guid tenantId, CancellationToken ct) =>
+        db.Database.SqlQuery<Guid>(
+                $"SELECT Id AS `Value` FROM users WHERE Id = {userId} AND TenantId = {tenantId} FOR UPDATE")
+            .ToListAsync(ct);
 
     private async Task<AuthResult> IssueAsync(AppUser user, Guid familyId, Guid? parentId,
         DateTime absoluteExpiresAt, ClientInfo client, DateTime now, CancellationToken ct)
