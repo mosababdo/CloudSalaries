@@ -1,0 +1,42 @@
+@host = https://localhost:53794
+
+### 1. Login, refresh token returned in the body (easy to chain)
+# @name login
+POST {{host}}/api/auth/login
+Content-Type: application/json
+
+{ "email": "admin@demo.test", "password": "Dev-Passw0rd!2026", "returnRefreshInBody": true }
+
+### 2. Refresh (rotates the token)
+# @name refresh1
+POST {{host}}/api/auth/refresh
+Content-Type: application/json
+
+{ "refreshToken": "{{login.response.body.$.refreshToken}}" }
+
+### 3. Refresh again with the NEW token (should succeed)
+# @name refresh2
+POST {{host}}/api/auth/refresh
+Content-Type: application/json
+
+{ "refreshToken": "{{refresh1.response.body.$.refreshToken}}" }
+
+### 4. Replay the ORIGINAL token, after waiting more than 5 seconds.
+###    Expect 401, and the whole family is revoked.
+POST {{host}}/api/auth/refresh
+Content-Type: application/json
+
+{ "refreshToken": "{{login.response.body.$.refreshToken}}" }
+
+### 5. Now the latest token must also be dead (expect 401)
+POST {{host}}/api/auth/refresh
+Content-Type: application/json
+
+{ "refreshToken": "{{refresh2.response.body.$.refreshToken}}" }
+
+### Public keys
+GET {{host}}/.well-known/jwks.json
+
+### Authenticated call: checks signature, kid, issuer, audience and tenant_id
+POST {{host}}/api/auth/logout-all
+Authorization: Bearer {{login.response.body.$.accessToken}}
